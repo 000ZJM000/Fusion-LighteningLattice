@@ -668,7 +668,7 @@ def _resnap_arc(seg, new_start=None, new_end=None, max_r_dev=0.01):
     a0 = math.atan2(p0[1] - center[1], p0[0] - center[0])
     a1 = math.atan2(p1[1] - center[1], p1[0] - center[0])
     sweep = (a1 - a0) % (2.0 * math.pi) if ccw else (a0 - a1) % (2.0 * math.pi)
-    if not (0.002 < sweep < math.pi + 1e-3):
+    if not (0.002 < sweep <= math.pi - 0.01):
         return None
     mid = _arc_midpoint(center, r, p0, p1, ccw)
     if not _valid_arc(p0, mid, p1, r, 0.02):
@@ -1007,6 +1007,107 @@ def _trim_shifted_concave(prev_s, curr_s, tolerance):
     return None
 
 
+def _collapse_z_folds(segs, max_fold_len=0.35):
+    """Collapse short 180-deg fold-back Z-glitches introduced near pinched eroded vertices."""
+    if not segs or segs[0][0] == "circle":
+        return segs
+    segs = list(segs)
+    max_passes = len(segs) * 2
+    passes = 0
+    while len(segs) >= 3 and passes < max_passes:
+        passes += 1
+        infos = [_prim_info(s) for s in segs]
+        n = len(segs)
+        removed = False
+        for i in range(n):
+            seg = segs[i]
+            ii = infos[i]
+            if seg[0] != "line" or ii["len"] >= max_fold_len or not ii["u_start"]:
+                continue
+            prev_idx = (i - 1) % n
+            next_idx = (i + 1) % n
+            ip = infos[prev_idx]
+            inx = infos[next_idx]
+            dot_p = (ip["u_end"][0] * ii["u_start"][0] + ip["u_end"][1] * ii["u_start"][1]) if ip["u_end"] else 1.0
+            dot_n = (ii["u_end"][0] * inx["u_start"][0] + ii["u_end"][1] * inx["u_start"][1]) if inx["u_start"] else 1.0
+            if dot_p >= -0.90 and dot_n >= -0.90:
+                continue
+            prev_seg = segs[prev_idx]
+            next_seg = segs[next_idx]
+            updated = False
+            if prev_seg[0] == "line" and next_seg[0] == "line" and ip["u_end"] and inx["u_start"]:
+                dot_pn = ip["u_end"][0] * inx["u_start"][0] + ip["u_end"][1] * inx["u_start"][1]
+                ax, ay = prev_seg[1]
+                bx, by = prev_seg[2]
+                cx, cy = next_seg[1]
+                dx, dy = next_seg[2]
+                if dot_pn > 0.99:
+                    # Nearly collinear flanking walls: bridge gap directly and let collinear merge simplify.
+                    lat = abs((cx - ax) * ip["u_end"][1] - (cy - ay) * ip["u_end"][0])
+                    if lat < 0.05:
+                        segs[next_idx] = ("line", prev_seg[2], next_seg[2])
+                        updated = True
+                if not updated:
+                    rx, ry = bx - ax, by - ay
+                    sx, sy = dx - cx, dy - cy
+                    det = rx * sy - ry * sx
+                    if abs(det) > 1e-9:
+                        t = ((cx - ax) * sy - (cy - ay) * sx) / det
+                        px, py = ax + t * rx, ay + t * ry
+                        if (math.hypot(px - bx, py - by) < 0.5 and math.hypot(px - cx, py - cy) < 0.5
+                                and (px - ax) * ip["u_end"][0] + (py - ay) * ip["u_end"][1] >= 0.005
+                                and (dx - px) * inx["u_start"][0] + (dy - py) * inx["u_start"][1] >= 0.005):
+                            segs[prev_idx] = ("line", prev_seg[1], (px, py))
+                            segs[next_idx] = ("line", (px, py), next_seg[2])
+                            updated = True
+                if not updated:
+                    if ip["len"] >= inx["len"]:
+                        segs[next_idx] = ("line", prev_seg[2], next_seg[2])
+                    else:
+                        segs[prev_idx] = ("line", prev_seg[1], next_seg[1])
+                    updated = True
+            elif prev_seg[0] == "arc" and next_seg[0] == "line":
+                segs[next_idx] = ("line", prev_seg[-1], next_seg[2])
+                updated = True
+            elif prev_seg[0] == "line" and next_seg[0] == "arc":
+                segs[prev_idx] = ("line", prev_seg[1], next_seg[1])
+                updated = True
+            elif prev_seg[0] == "arc" and next_seg[0] == "arc":
+                fp = circle_through(prev_seg[1], prev_seg[2], prev_seg[3])
+                fn = circle_through(next_seg[1], next_seg[2], next_seg[3])
+                if fp and fn:
+                    cands = _intersect_circle_circle(fp[0], fp[1], fn[0], fn[1])
+                    ref = (0.5 * (prev_seg[-1][0] + next_seg[1][0]), 0.5 * (prev_seg[-1][1] + next_seg[1][1]))
+                    cands.sort(key=lambda pt: math.hypot(pt[0] - ref[0], pt[1] - ref[1]))
+                    for pt in cands:
+                        if math.hypot(pt[0] - prev_seg[-1][0], pt[1] - prev_seg[-1][1]) < 0.25 and math.hypot(pt[0] - next_seg[1][0], pt[1] - next_seg[1][1]) < 0.25:
+                            rp = _resnap_arc(prev_seg, new_end=pt)
+                            rn = _resnap_arc(next_seg, new_start=pt)
+                            if rp is not None and rn is not None:
+                                segs[prev_idx] = rp
+                                segs[next_idx] = rn
+                                updated = True
+                                break
+                if not updated and math.hypot(next_seg[1][0] - prev_seg[-1][0], next_seg[1][1] - prev_seg[-1][1]) <= 0.01:
+                    pm = (0.5 * (prev_seg[-1][0] + next_seg[1][0]), 0.5 * (prev_seg[-1][1] + next_seg[1][1]))
+                    rp = _resnap_arc(prev_seg, new_end=pm)
+                    rn = _resnap_arc(next_seg, new_start=pm)
+                    if rp is not None and rn is not None:
+                        segs[prev_idx] = rp
+                        segs[next_idx] = rn
+                        updated = True
+            if updated:
+                segs.pop(i)
+                removed = True
+                break
+        if not removed:
+            break
+    if len(segs) >= 2:
+        segs = _merge_collinear_prims(segs, max_dev=0.005)
+        segs = _stitch_segments(segs, 0.005)
+    return segs
+
+
 def analytical_dilate_ring(ring_pts_mm, radius, tolerance=0.02):
     """Analytically dilate (+radius) a CCW-outer or CW-inner eroded ring.
 
@@ -1120,6 +1221,7 @@ def analytical_dilate_ring(ring_pts_mm, radius, tolerance=0.02):
     if len(out) < 2:
         return None
     stitched = _stitch_segments(out, 0.005)
+    stitched = _collapse_z_folds(stitched)
     if len(stitched) < 2:
         return None
     for idx_s, seg in enumerate(stitched):
@@ -1133,7 +1235,103 @@ def analytical_dilate_ring(ring_pts_mm, radius, tolerance=0.02):
             fc = circle_through(seg[1], seg[2], seg[3])
             if not fc or not _valid_arc(seg[1], seg[2], seg[3], fc[1], tolerance):
                 return None
+    if has_analytical_self_intersection(stitched):
+        return None
     return stitched
+
+
+def _point_on_prim_interior(info, pt, end_tol=1e-4):
+    """Return True if pt lies strictly in the interior of primitive `info`."""
+    if (math.hypot(pt[0] - info["a"][0], pt[1] - info["a"][1]) <= end_tol
+            or math.hypot(pt[0] - info["b"][0], pt[1] - info["b"][1]) <= end_tol):
+        return False
+    if info["kind"] == "line":
+        u = info["u_start"]
+        if not u:
+            return False
+        s = (pt[0] - info["a"][0]) * u[0] + (pt[1] - info["a"][1]) * u[1]
+        if not (end_tol < s < info["len"] - end_tol):
+            return False
+        return math.hypot(pt[0] - (info["a"][0] + s * u[0]), pt[1] - (info["a"][1] + s * u[1])) <= 1e-4
+    c, r = info["center"], info["r"]
+    if abs(math.hypot(pt[0] - c[0], pt[1] - c[1]) - r) > 1e-4:
+        return False
+    ang = math.atan2(pt[1] - c[1], pt[0] - c[0])
+    da = (ang - info["a0"]) % (2.0 * math.pi) if info["ccw"] else (info["a0"] - ang) % (2.0 * math.pi)
+    ang_tol = end_tol / max(r, 1e-6)
+    return ang_tol < da < info["sweep"] - ang_tol
+
+
+def _prim_bbox(info):
+    if info["kind"] == "line":
+        a, b = info["a"], info["b"]
+        return min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1])
+    c, r = info["center"], info["r"]
+    xs = [info["a"][0], info["m"][0], info["b"][0]]
+    ys = [info["a"][1], info["m"][1], info["b"][1]]
+    for ang, px, py in ((0.0, c[0] + r, c[1]), (0.5 * math.pi, c[0], c[1] + r),
+                        (math.pi, c[0] - r, c[1]), (-0.5 * math.pi, c[0], c[1] - r)):
+        da = (ang - info["a0"]) % (2.0 * math.pi) if info["ccw"] else (info["a0"] - ang) % (2.0 * math.pi)
+        if 0.0 <= da <= info["sweep"]:
+            xs.append(px)
+            ys.append(py)
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def has_analytical_self_intersection(segs):
+    """Return True if exact analytical segments self-intersect, exceed 180 deg, or fold back."""
+    if not segs:
+        return True
+    if segs[0][0] == "circle":
+        return False
+    if len(segs) < 2:
+        return True
+    infos = [_prim_info(s) for s in segs]
+    for info in infos:
+        if info["kind"] == "arc" and info["sweep"] > math.pi - 1e-3:
+            return True
+    n = len(infos)
+    for i in range(n):
+        ii = infos[i]
+        ij = infos[(i + 1) % n]
+        u_end, u_next = ii["u_end"], ij["u_start"]
+        if u_end and u_next:
+            dot = u_end[0] * u_next[0] + u_end[1] * u_next[1]
+            if dot < -0.995 or (dot < -0.98 and min(ii["len"], ij["len"]) < 0.5):
+                return True
+    bboxes = [_prim_bbox(info) for info in infos]
+    for i in range(n):
+        bi = bboxes[i]
+        ii = infos[i]
+        for j in range(i + 1, n):
+            bj = bboxes[j]
+            if bi[2] + 1e-3 < bj[0] or bj[2] + 1e-3 < bi[0] or bi[3] + 1e-3 < bj[1] or bj[3] + 1e-3 < bi[1]:
+                continue
+            ij = infos[j]
+            cands = []
+            if ii["kind"] == "line" and ij["kind"] == "line":
+                ax, ay = ii["a"]
+                bx, by = ii["b"]
+                cx, cy = ij["a"]
+                dx, dy = ij["b"]
+                rx, ry = bx - ax, by - ay
+                sx, sy = dx - cx, dy - cy
+                det = rx * sy - ry * sx
+                if abs(det) > 1e-10:
+                    t = ((cx - ax) * sy - (cy - ay) * sx) / det
+                    cands.append((ax + t * rx, ay + t * ry))
+            elif ii["kind"] == "line" and ij["kind"] == "arc":
+                if ii["u_start"]:
+                    cands = [pt for _, pt in _intersect_line_circle(ii["a"], ii["u_start"], ij["center"], ij["r"])]
+            elif ii["kind"] == "arc" and ij["kind"] == "line":
+                if ij["u_start"]:
+                    cands = [pt for _, pt in _intersect_line_circle(ij["a"], ij["u_start"], ii["center"], ii["r"])]
+            else:
+                cands = _intersect_circle_circle(ii["center"], ii["r"], ij["center"], ij["r"])
+            for pt in cands:
+                if _point_on_prim_interior(ii, pt) and _point_on_prim_interior(ij, pt):
+                    return True
+    return False
 
 
 def apply_corners_with_poly(path, corner_style="fillet", radius=0.0, tolerance=0.02, is_outer=True):

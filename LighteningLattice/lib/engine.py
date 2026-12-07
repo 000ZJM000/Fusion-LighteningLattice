@@ -10,6 +10,7 @@ from .curves import (
     apply_corners_with_poly,
     detect_circle,
     extract_primitives,
+    has_analytical_self_intersection,
     primitives_area,
     sample_primitives,
 )
@@ -591,6 +592,8 @@ def _ring_segs_clean(segs, is_outer, tolerance):
             cross = abs((m[0] - a[0]) * (b[1] - a[1]) - (m[1] - a[1]) * (b[0] - a[0]))
             if cross / chord < min_arc_sag:
                 return False
+    if has_analytical_self_intersection(segs):
+        return False
     pts = sample_primitives(segs, min(tolerance, 0.015))
     if len(pts) < 3:
         return False
@@ -610,6 +613,24 @@ def _poly_line_segs(ring_pts, min_seg=0.005):
             pts.append(pt)
     while len(pts) > 2 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) < min_seg:
         pts.pop()
+    changed = True
+    while changed and len(pts) >= 4:
+        changed = False
+        cleaned = []
+        m = len(pts)
+        for i in range(m):
+            a, b, c = pts[(i - 1) % m], pts[i], pts[(i + 1) % m]
+            u1x, u1y = b[0] - a[0], b[1] - a[1]
+            u2x, u2y = c[0] - b[0], c[1] - b[1]
+            l1, l2 = math.hypot(u1x, u1y), math.hypot(u2x, u2y)
+            if l1 < min_seg or l2 < min_seg:
+                changed = True
+                continue
+            if (u1x * u2x + u1y * u2y) / (l1 * l2) < -0.98:
+                changed = True
+                continue
+            cleaned.append(b)
+        pts = cleaned
     if len(pts) < 3:
         return []
     return [("line", pts[i], pts[(i + 1) % len(pts)]) for i in range(len(pts))]

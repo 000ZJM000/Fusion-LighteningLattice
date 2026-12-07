@@ -240,14 +240,14 @@ def _resolve_endpoints(curve, start_xy, end_xy, given_start_sp=None, given_end_s
     sp = curve.startSketchPoint
     ep = curve.endSketchPoint
     if given_start_sp is not None:
-        if sp is given_start_sp:
+        if sp == given_start_sp:
             return sp, ep
-        if ep is given_start_sp:
+        if ep == given_start_sp:
             return ep, sp
     if given_end_sp is not None:
-        if ep is given_end_sp:
+        if ep == given_end_sp:
             return sp, ep
-        if sp is given_end_sp:
+        if sp == given_end_sp:
             return ep, sp
     sg = sp.geometry
     eg = ep.geometry
@@ -384,8 +384,21 @@ def write_sketch(design, face, frame, result, config, name, smooth=True, progres
     expected_profiles = sum(len(component) for component in result.holes)
     if sketch.profiles.count != expected_profiles:
         count = sketch.profiles.count
+        areas_mm2 = []
+        for prof in items(sketch.profiles):
+            try:
+                props = prof.areaProperties(adsk.fusion.CalculationAccuracy.LowCalculationAccuracy)
+                areas_mm2.append(round(props.area * 100.0, 4))
+            except (RuntimeError, AttributeError):
+                pass
+        detail = ""
+        if areas_mm2:
+            areas_mm2.sort()
+            tiny = [a for a in areas_mm2 if a < 1.0]
+            detail = (f"（最小面积 {areas_mm2[0]} mm²，最大 {areas_mm2[-1]} mm²"
+                      + (f"，其中 {len(tiny)} 个小于 1 mm²：{tiny[:5]}" if tiny else "") + "）")
         sketch.deleteMe()
-        raise RuntimeError(f"草图得到 {count} 个闭合区域，预期 {expected_profiles} 个。"
+        raise RuntimeError(f"草图得到 {count} 个闭合区域，预期 {expected_profiles} 个{detail}。"
                            "请增大最小孔宽，或检查是否有交叉曲线。")
     return sketch
 
