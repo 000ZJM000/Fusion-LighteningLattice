@@ -1014,7 +1014,7 @@ def generate(scene, config=None, cancel=None, cached_domain=None):
                 s_inners = [[(cx + (x - cx) * size, cy + (y - cy) * size) for x, y in h]
                             for h in inner_list]
                 sbox = (cx + (pbox[0] - cx) * size, cy + (pbox[1] - cy) * size,
-                        cx + (pbox[2] - cx) * size, cy + (pbox[3] - cx) * size)
+                        cx + (pbox[2] - cx) * size, cy + (pbox[3] - cy) * size)
             if not _boxes_overlap(sbox, safe_box):
                 continue
             enc_list = [g.oriented(g.encode(s_outer))]
