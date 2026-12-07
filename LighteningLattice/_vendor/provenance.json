@@ -1,0 +1,30 @@
+{
+  "package": "pyclipper",
+  "version": "1.4.0",
+  "wheels": [
+    {
+      "abi": "cp311",
+      "filename": "pyclipper-1.4.0-cp311-cp311-win_amd64.whl",
+      "sha256": "e9b973467d9c5fa9bc30bb6ac95f9f4d7c3d9fc25f6cf2d1cc972088e5955c01",
+      "url": "https://files.pythonhosted.org/packages/3a/76/4901de2919198bb2bd3d989f86d4a1dff363962425bb2d63e24e6c990042/pyclipper-1.4.0-cp311-cp311-win_amd64.whl"
+    },
+    {
+      "abi": "cp312",
+      "filename": "pyclipper-1.4.0-cp312-cp312-win_amd64.whl",
+      "sha256": "d1e5498d883b706a4ce636247f0d830c6eb34a25b843a1b78e2c969754ca9037",
+      "url": "https://files.pythonhosted.org/packages/97/77/dfea08e3b230b82ee22543c30c35d33d42f846a77f96caf7c504dd54fab1/pyclipper-1.4.0-cp312-cp312-win_amd64.whl"
+    },
+    {
+      "abi": "cp313",
+      "filename": "pyclipper-1.4.0-cp313-cp313-win_amd64.whl",
+      "sha256": "d4b2d7c41086f1927d14947c563dfc7beed2f6c0d9af13c42fe3dcdc20d35832",
+      "url": "https://files.pythonhosted.org/packages/ba/42/0a1920d276a0e1ca21dc0d13ee9e3ba10a9a8aa3abac76cd5e5a9f503306/pyclipper-1.4.0-cp313-cp313-win_amd64.whl"
+    },
+    {
+      "abi": "cp314",
+      "filename": "pyclipper-1.4.0-cp314-cp314-win_amd64.whl",
+      "sha256": "6c317e182590c88ec0194149995e3d71a979cfef3b246383f4e035f9d4a11826",
+      "url": "https://files.pythonhosted.org/packages/e3/d7/7f4354e69f10a917e5c7d5d72a499ef2e10945312f5e72c414a0a08d2ae4/pyclipper-1.4.0-cp314-cp314-win_amd64.whl"
+    }
+  ]
+}

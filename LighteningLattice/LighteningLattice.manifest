@@ -1,0 +1,9 @@
+{
+  "autodeskProduct": "Fusion360",
+  "type": "addin",
+  "author": "Jeremy",
+  "description": {"": "Planar lightening lattice with branching, fixed patterns, custom beams, avoid zones, optimal truss and true arc sketch output", "zh-CN": "减重孔生成器：仿生分枝、多种固定晶格、手动画线自定义梁、避让区域、力学最优连接与原生圆弧闭合草图"},
+  "version": "1.0.2",
+  "runOnStartup": true,
+  "supportedOS": "windows"
+}
