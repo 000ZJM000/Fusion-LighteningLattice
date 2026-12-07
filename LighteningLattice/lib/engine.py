@@ -566,6 +566,55 @@ def opening_factor(center, box, scene, config):
     return 1 - config.gradient_strength * (1 - max(0, min(1, value)))
 
 
+def _ring_segs_clean(segs, is_outer, tolerance):
+    """Verify curve segments are strictly closed, non-degenerate, and topologically simple."""
+    if not segs:
+        return False
+    if segs[0][0] == "circle":
+        return segs[0][2] >= 0.02
+    if len(segs) < 2:
+        return False
+    n = len(segs)
+    min_arc_chord = max(0.02, tolerance)
+    min_arc_sag = max(0.001, tolerance / 20.0)
+    for k, seg in enumerate(segs):
+        chord = math.hypot(seg[-1][0] - seg[1][0], seg[-1][1] - seg[1][1])
+        if chord < 0.005:
+            return False
+        nxt = segs[(k + 1) % n]
+        if math.hypot(nxt[1][0] - seg[-1][0], nxt[1][1] - seg[-1][1]) > 1e-4:
+            return False
+        if seg[0] == "arc":
+            if chord < min_arc_chord:
+                return False
+            a, m, b = seg[1], seg[2], seg[3]
+            cross = abs((m[0] - a[0]) * (b[1] - a[1]) - (m[1] - a[1]) * (b[0] - a[0]))
+            if cross / chord < min_arc_sag:
+                return False
+    pts = sample_primitives(segs, min(tolerance, 0.015))
+    if len(pts) < 3:
+        return False
+    enc = g.oriented(g.encode(pts), True)
+    if len(enc) < 3 or abs(g.pc.Area(enc)) <= 1:
+        return False
+    simp = g.components([enc])
+    return len(simp) == 1 and len(simp[0]) == 1
+
+
+def _poly_line_segs(ring_pts, min_seg=0.005):
+    """Convert a simple polygon contour into strictly closed >= min_seg line segments."""
+    pts = []
+    for p in ring_pts:
+        pt = (float(p[0]), float(p[1]))
+        if not pts or math.hypot(pt[0] - pts[-1][0], pt[1] - pts[-1][1]) >= min_seg:
+            pts.append(pt)
+    while len(pts) > 2 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) < min_seg:
+        pts.pop()
+    if len(pts) < 3:
+        return []
+    return [("line", pts[i], pts[(i + 1) % len(pts)]) for i in range(len(pts))]
+
+
 def _filleted_comp_rings(comp, radius, erode_tol, tolerance, min_gap=0.0):
     """Apply exact analytical morphological opening to a component and return [(segs_list, ...)]."""
     eps = min(0.01, max(0.005, tolerance * 0.4))
@@ -595,24 +644,45 @@ def _filleted_comp_rings(comp, radius, erode_tol, tolerance, min_gap=0.0):
     out = []
     for ec in e_comps:
         ring_segs = []
-        fallback_oc = None
+        ok = True
         for r_idx, ring in enumerate(ec):
             segs = analytical_dilate_ring(g.decode(ring), radius, tolerance)
-            if not segs:
-                if fallback_oc is None:
-                    fb_paths = g.offset(ec, radius, erode_tol, True)
-                    fb_comps = g.components(fb_paths)
-                    fallback_oc = fb_comps[0] if fb_comps else []
-                if r_idx < len(fallback_oc):
-                    segs = extract_primitives(g.decode(fallback_oc[r_idx]), tolerance)
-            if not segs:
+            if not segs or not _ring_segs_clean(segs, r_idx == 0, tolerance):
                 if r_idx == 0:
-                    ring_segs = []
+                    ok = False
                     break
                 continue
             ring_segs.append(segs)
-        if ring_segs:
+        if ok and len(ring_segs) > 1:
+            encs = [g.oriented(g.encode(sample_primitives(s, min(tolerance, 0.015))), i == 0)
+                    for i, s in enumerate(ring_segs)]
+            if not all(len(e) >= 3 and abs(g.pc.Area(e)) > 1 for e in encs):
+                ok = False
+            else:
+                multi = g.components(encs)
+                if len(multi) != 1 or len(multi[0]) != len(ring_segs):
+                    ok = False
+        if ok and ring_segs:
             out.append(ring_segs)
+            continue
+
+        # Fallback to Clipper's guaranteed-simple offset result for self-touching / tricky rings.
+        fb_paths = g.offset(ec, radius, erode_tol, True)
+        for fc in g.components(fb_paths):
+            fb_rings = []
+            for r_idx, fb_ring in enumerate(fc):
+                fb_pts = g.decode(fb_ring)
+                segs = extract_primitives(fb_pts, tolerance)
+                if not _ring_segs_clean(segs, r_idx == 0, tolerance):
+                    segs = _poly_line_segs(fb_pts)
+                if not segs:
+                    if r_idx == 0:
+                        fb_rings = []
+                        break
+                    continue
+                fb_rings.append(segs)
+            if fb_rings:
+                out.append(fb_rings)
     return out
 
 
@@ -877,9 +947,14 @@ def _component_to_curves(comp, config, check_min_width=True, measure_only=False)
             segs, poly_pts = apply_corners_with_poly(
                 pts, config.corner_style, config.fillet,
                 config.tolerance, is_outer=(ring_idx == 0))
+            if not _ring_segs_clean(segs, ring_idx == 0, config.tolerance):
+                segs = _poly_line_segs(pts)
+                poly_pts = [s[1] for s in segs] if segs else []
             if not segs or len(poly_pts) < 3:
-                valid = False
-                break
+                if ring_idx == 0:
+                    valid = False
+                    break
+                continue
             if measure_only:
                 ring_area = primitives_area(segs)
             else:

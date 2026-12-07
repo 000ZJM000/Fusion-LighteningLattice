@@ -301,6 +301,7 @@ def write_sketch(design, face, frame, result, config, name, smooth=True, progres
                     segments = compact_ring(path, config.tolerance, smooth)
                 previous, first = None, None
                 prev_xy = None
+                first_xy = None
                 last_idx = len(segments) - 1
                 for seg_idx, segment in enumerate(segments):
                     kind = segment[0]
@@ -315,17 +316,23 @@ def write_sketch(design, face, frame, result, config, name, smooth=True, progres
 
                     is_last = seg_idx == last_idx
                     s_xy = prev_xy if prev_xy is not None else to_xy(segment[1])
-                    e_xy = to_xy(segment[-1])
+                    e_xy = first_xy if (first_xy is not None and is_last) else to_xy(segment[-1])
                     start_arg = previous if previous is not None else to_pt3(s_xy)
                     end_arg = first if (first is not None and is_last) else to_pt3(e_xy)
                     if start_arg is end_arg:
                         continue
                     chord_cm = math.hypot(e_xy[0] - s_xy[0], e_xy[1] - s_xy[1])
-                    if chord_cm < 5e-5:
+                    must_close = is_last and first is not None and previous is not None and previous is not first
+                    if chord_cm < 5e-5 and not (must_close and chord_cm >= 1e-5):
                         continue
 
                     if kind == "arc":
                         m_xy = to_xy(segment[2])
+                        sag_cm = (abs((m_xy[0] - s_xy[0]) * (e_xy[1] - s_xy[1])
+                                      - (m_xy[1] - s_xy[1]) * (e_xy[0] - s_xy[0])) / max(chord_cm, 1e-12))
+                        if chord_cm < 2e-3 or sag_cm < 1e-4:
+                            kind = "line"
+                    if kind == "arc":
                         created = None
                         try:
                             created = arcs_api.addByThreePoints(start_arg, to_pt3(m_xy), end_arg)
@@ -338,6 +345,7 @@ def write_sketch(design, face, frame, result, config, name, smooth=True, progres
                                 created.isFixed = True
                             if first is None:
                                 first = logical_start
+                                first_xy = s_xy
                             previous = logical_end
                             prev_xy = e_xy
                         else:
@@ -348,6 +356,7 @@ def write_sketch(design, face, frame, result, config, name, smooth=True, progres
                                 l1.isFixed = True
                             if first is None:
                                 first = ls1
+                                first_xy = s_xy
                             l2 = lines_api.addByTwoPoints(le1, end_arg)
                             _, le2 = _resolve_endpoints(l2, m_xy, e_xy, le1, first if is_last else None)
                             if lock:
@@ -362,6 +371,7 @@ def write_sketch(design, face, frame, result, config, name, smooth=True, progres
                             curve.isFixed = True
                         if first is None:
                             first = logical_start
+                            first_xy = s_xy
                         previous = logical_end
                         prev_xy = e_xy
     except Exception:

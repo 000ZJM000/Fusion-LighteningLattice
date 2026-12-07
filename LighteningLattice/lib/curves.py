@@ -642,57 +642,92 @@ def _extract_with_spans(path, tolerance=0.02):
 def extract_primitives(path, tolerance=0.02):
     """Extract clean base lines/arcs/circle from a sampled Clipper polygon contour."""
     items, _ = _extract_with_spans(path, tolerance)
-    return [seg for seg, _ in items]
+    segs = [seg for seg, _ in items]
+    if len(segs) >= 2 and segs[0][0] != "circle":
+        segs = _merge_collinear_prims(_stitch_segments(segs, 0.005))
+        segs = _stitch_segments(segs, 0.005)
+    return segs
+
+
+def _resnap_arc(seg, new_start=None, new_end=None, max_r_dev=0.01):
+    """Re-snap an arc's start/end endpoint onto a junction while keeping true circle geometry."""
+    a, m, b = seg[1], seg[2], seg[3]
+    fitted = circle_through(a, m, b)
+    if not fitted:
+        return None
+    center, r = fitted
+    p0 = new_start if new_start is not None else a
+    p1 = new_end if new_end is not None else b
+    if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) < 0.005:
+        return None
+    if abs(math.hypot(p0[0] - center[0], p0[1] - center[1]) - r) > max_r_dev:
+        return None
+    if abs(math.hypot(p1[0] - center[0], p1[1] - center[1]) - r) > max_r_dev:
+        return None
+    ccw = ((m[0] - a[0]) * (b[1] - a[1]) - (m[1] - a[1]) * (b[0] - a[0])) > 0
+    a0 = math.atan2(p0[1] - center[1], p0[0] - center[0])
+    a1 = math.atan2(p1[1] - center[1], p1[0] - center[0])
+    sweep = (a1 - a0) % (2.0 * math.pi) if ccw else (a0 - a1) % (2.0 * math.pi)
+    if not (0.002 < sweep < math.pi + 1e-3):
+        return None
+    mid = _arc_midpoint(center, r, p0, p1, ccw)
+    if not _valid_arc(p0, mid, p1, r, 0.02):
+        return None
+    return ("arc", p0, mid, p1)
+
+
+def _join_pair(seg_prev, seg_next, snap_tol):
+    """Close gap between two consecutive segments; returns (updated_prev, updated_next)."""
+    p_end = seg_prev[-1]
+    p_next = seg_next[1]
+    if p_end == p_next:
+        return seg_prev, seg_next
+    if seg_prev[0] == "line" and seg_next[0] == "arc":
+        return ("line", seg_prev[1], p_next), seg_next
+    if seg_prev[0] == "arc" and seg_next[0] == "line":
+        return seg_prev, ("line", p_end, seg_next[2])
+    if seg_prev[0] == "line" and seg_next[0] == "line":
+        return ("line", seg_prev[1], p_next), seg_next
+    # Both arcs: snap tiny <= snap_tol discrepancies via their shared midpoint.
+    if math.hypot(p_next[0] - p_end[0], p_next[1] - p_end[1]) <= snap_tol:
+        pm = (0.5 * (p_end[0] + p_next[0]), 0.5 * (p_end[1] + p_next[1]))
+        rp = _resnap_arc(seg_prev, new_end=pm)
+        rn = _resnap_arc(seg_next, new_start=pm)
+        if rp is not None and rn is not None:
+            return rp, rn
+    return seg_prev, seg_next
 
 
 def _stitch_segments(segments, min_seg):
     """Ensure consecutive segments share exact endpoints and have no degenerate zero-length lines."""
     if not segments or segments[0][0] == "circle":
         return segments
-    cleaned = []
-    for seg in segments:
-        if seg[0] == "line":
-            if math.hypot(seg[2][0] - seg[1][0], seg[2][1] - seg[1][1]) >= min_seg:
-                cleaned.append(seg)
-        else:
-            if math.hypot(seg[3][0] - seg[1][0], seg[3][1] - seg[1][1]) >= min_seg:
-                cleaned.append(seg)
+    snap_tol = max(min_seg, 0.005)
+    cleaned = [
+        seg for seg in segments
+        if math.hypot(seg[-1][0] - seg[1][0], seg[-1][1] - seg[1][1]) >= min_seg
+    ]
     if len(cleaned) < 2:
-        return segments
-    # Enforce exact shared endpoints without breaking arc geometry.
-    fixed = []
+        return cleaned if cleaned else segments
+    for _pass in range(2):
+        n = len(cleaned)
+        for i in range(n):
+            nxt_i = (i + 1) % n
+            cleaned[i], cleaned[nxt_i] = _join_pair(cleaned[i], cleaned[nxt_i], snap_tol)
+        # Drop any lines that collapsed below min_seg after endpoint snapping and re-join neighbors.
+        filtered = []
+        for seg in cleaned:
+            if seg[0] == "line" and math.hypot(seg[2][0] - seg[1][0], seg[2][1] - seg[1][1]) < min_seg:
+                continue
+            filtered.append(seg)
+        if len(filtered) < 2:
+            break
+        cleaned = filtered
     n = len(cleaned)
-    for i, seg in enumerate(cleaned):
-        nxt = cleaned[(i + 1) % n]
-        p_end = seg[-1]
-        p_next = nxt[1]
-        if p_end != p_next:
-            # Prefer snapping line endpoints onto arc endpoints rather than moving arcs.
-            if seg[0] == "line" and nxt[0] == "arc":
-                seg = ("line", seg[1], p_next)
-            elif seg[0] == "arc" and nxt[0] == "line":
-                pass
-            else:
-                seg = ("line", seg[1], p_next) if seg[0] == "line" else seg
-        fixed.append(seg)
-    # Second pass: sync line starts to previous segment ends.
-    final = []
-    for i, seg in enumerate(fixed):
-        prev_end = fixed[(i - 1) % len(fixed)][-1]
-        if seg[0] == "line" and seg[1] != prev_end:
-            seg = ("line", prev_end, seg[2])
-        if seg[0] == "line" and math.hypot(seg[2][0] - seg[1][0], seg[2][1] - seg[1][1]) < min_seg:
-            continue
-        final.append(seg)
-    if not final:
-        return segments
-    # Final close check.
-    if len(final) >= 2 and final[-1][-1] != final[0][1]:
-        if final[-1][0] == "line":
-            final[-1] = ("line", final[-1][1], final[0][1])
-        elif final[0][0] == "line":
-            final[0] = ("line", final[-1][-1], final[0][2])
-    return final
+    for i in range(n):
+        nxt_i = (i + 1) % n
+        cleaned[i], cleaned[nxt_i] = _join_pair(cleaned[i], cleaned[nxt_i], snap_tol)
+    return cleaned
 
 
 def _unit(dx, dy):
@@ -893,6 +928,85 @@ def _point_on_prim_from_start(info, s):
     return (c[0] + r * math.cos(ang), c[1] + r * math.sin(ang))
 
 
+def _trim_shifted_concave(prev_s, curr_s, tolerance):
+    """Trim two intersecting concave shifted primitives (including arc junctions) to their exact crossing."""
+    p_end = prev_s[2] if prev_s[0] == "line" else prev_s[3]
+    p_start = curr_s[1]
+    if prev_s[0] == "line" and curr_s[0] == "line":
+        ax, ay = prev_s[1]
+        bx, by = prev_s[2]
+        cx, cy = curr_s[1]
+        dx, dy = curr_s[2]
+        rx, ry = bx - ax, by - ay
+        sx, sy = dx - cx, dy - cy
+        det = rx * sy - ry * sx
+        if abs(det) <= 1e-9:
+            return None
+        t = ((cx - ax) * sy - (cy - ay) * sx) / det
+        px, py = ax + t * rx, ay + t * ry
+        if math.hypot(px - p_end[0], py - p_end[1]) >= 0.25 or math.hypot(px - p_start[0], py - p_start[1]) >= 0.25:
+            return None
+        p_int = (px, py)
+        if math.hypot(p_int[0] - ax, p_int[1] - ay) < 0.005 or math.hypot(dx - p_int[0], dy - p_int[1]) < 0.005:
+            return None
+        return (
+            ("line", prev_s[1], p_int, prev_s[3], prev_s[4], prev_s[5], prev_s[6]),
+            ("line", p_int, curr_s[2], curr_s[3], curr_s[4], curr_s[5], curr_s[6]),
+        )
+
+    def _geom(s):
+        if s[0] == "line":
+            u = _unit(s[2][0] - s[1][0], s[2][1] - s[1][1])
+            return ("line", s[1], u) if u else None
+        fc = circle_through(s[1], s[2], s[3])
+        return ("circle", fc[0], fc[1]) if fc else None
+
+    g1, g2 = _geom(prev_s), _geom(curr_s)
+    if not g1 or not g2:
+        return None
+    if g1[0] == "line" and g2[0] == "circle":
+        cands = [pt for _, pt in _intersect_line_circle(g1[1], g1[2], g2[1], g2[2])]
+    elif g1[0] == "circle" and g2[0] == "line":
+        cands = [pt for _, pt in _intersect_line_circle(g2[1], g2[2], g1[1], g1[2])]
+    elif g1[0] == "circle" and g2[0] == "circle":
+        cands = _intersect_circle_circle(g1[1], g1[2], g2[1], g2[2])
+    else:
+        return None
+    ref = (0.5 * (p_end[0] + p_start[0]), 0.5 * (p_end[1] + p_start[1]))
+    cands.sort(key=lambda pt: math.hypot(pt[0] - ref[0], pt[1] - ref[1]))
+    for p_int in cands:
+        if math.hypot(p_int[0] - p_end[0], p_int[1] - p_end[1]) >= 0.25:
+            continue
+        if math.hypot(p_int[0] - p_start[0], p_int[1] - p_start[1]) >= 0.25:
+            continue
+        if prev_s[0] == "line":
+            ux, uy = prev_s[2][0] - prev_s[1][0], prev_s[2][1] - prev_s[1][1]
+            if (p_int[0] - prev_s[1][0]) * ux + (p_int[1] - prev_s[1][1]) * uy <= 0:
+                continue
+            if math.hypot(p_int[0] - prev_s[1][0], p_int[1] - prev_s[1][1]) < 0.005:
+                continue
+            new_prev = ("line", prev_s[1], p_int, prev_s[3], prev_s[4], prev_s[5], prev_s[6])
+        else:
+            rp = _resnap_arc(("arc", prev_s[1], prev_s[2], prev_s[3]), new_end=p_int)
+            if rp is None:
+                continue
+            new_prev = ("arc", rp[1], rp[2], rp[3], prev_s[4], prev_s[5], prev_s[6], prev_s[7])
+        if curr_s[0] == "line":
+            ux, uy = curr_s[2][0] - curr_s[1][0], curr_s[2][1] - curr_s[1][1]
+            if (curr_s[2][0] - p_int[0]) * ux + (curr_s[2][1] - p_int[1]) * uy <= 0:
+                continue
+            if math.hypot(curr_s[2][0] - p_int[0], curr_s[2][1] - p_int[1]) < 0.005:
+                continue
+            new_curr = ("line", p_int, curr_s[2], curr_s[3], curr_s[4], curr_s[5], curr_s[6])
+        else:
+            rn = _resnap_arc(("arc", curr_s[1], curr_s[2], curr_s[3]), new_start=p_int)
+            if rn is None:
+                continue
+            new_curr = ("arc", rn[1], rn[2], rn[3], curr_s[4], curr_s[5], curr_s[6], curr_s[7])
+        return new_prev, new_curr
+    return None
+
+
 def analytical_dilate_ring(ring_pts_mm, radius, tolerance=0.02):
     """Analytically dilate (+radius) a CCW-outer or CW-inner eroded ring.
 
@@ -982,28 +1096,20 @@ def analytical_dilate_ring(ring_pts_mm, radius, tolerance=0.02):
                     if _valid_arc(p_end, m1, pm, radius, tolerance) and _valid_arc(pm, m2, p_start, radius, tolerance):
                         out.append(("arc", p_end, m1, pm))
                         out.append(("arc", pm, m2, p_start))
-            elif cross_n < -0.005 and prev_s[0] == "line" and curr_s[0] == "line":
-                # Trim/intersect adjacent concave shifted lines to avoid micro-chord self-crossings.
-                ax, ay = prev_s[1]
-                bx, by = prev_s[2]
-                cx, cy = curr_s[1]
-                dx, dy = curr_s[2]
-                rx, ry = bx - ax, by - ay
-                sx, sy = dx - cx, dy - cy
-                det = rx * sy - ry * sx
-                if abs(det) > 1e-9:
-                    t = ((cx - ax) * sy - (cy - ay) * sx) / det
-                    px, py = ax + t * rx, ay + t * ry
-                    if math.hypot(px - p_end[0], py - p_end[1]) < 0.25 and math.hypot(px - p_start[0], py - p_start[1]) < 0.25:
-                        p_int = (px, py)
-                        if out and out[-1][0] == "line":
-                            out[-1] = ("line", out[-1][1], p_int)
-                        elif i == 0:
-                            shifted[-1] = ("line", prev_s[1], p_int, prev_s[3], prev_s[4], prev_s[5], prev_s[6])
-                        curr_s = ("line", p_int, curr_s[2], curr_s[3], curr_s[4], curr_s[5], curr_s[6])
-        elif out and math.hypot(p_start[0] - out[-1][-1][0], p_start[1] - out[-1][-1][1]) > 0.002:
-            # Tiny bridge if a collapsed concave corner left a residual step between arcs.
-            if curr_s[0] != "point":
+            elif cross_n < -0.005:
+                trimmed_pair = _trim_shifted_concave(prev_s, curr_s, tolerance)
+                if trimmed_pair is not None:
+                    new_prev, curr_s = trimmed_pair
+                    if out and out[-1][0] in ("line", "arc"):
+                        out[-1] = new_prev[:3] if new_prev[0] == "line" else new_prev[:4]
+                    elif i == 0:
+                        shifted[-1] = new_prev
+        elif out and math.hypot(p_start[0] - out[-1][-1][0], p_start[1] - out[-1][-1][1]) >= 0.005:
+            # Tiny bridge only if collinear/forward; reject backward steps that cross neighbors.
+            gap_v = (p_start[0] - out[-1][-1][0], p_start[1] - out[-1][-1][1])
+            u_prev = _prim_info(out[-1])["u_end"]
+            u_bridge = _unit(gap_v[0], gap_v[1])
+            if curr_s[0] != "point" and u_prev and u_bridge and (u_prev[0] * u_bridge[0] + u_prev[1] * u_bridge[1]) >= -0.3:
                 out.append(("line", out[-1][-1], p_start))
 
         if curr_s[0] == "line":
@@ -1013,14 +1119,20 @@ def analytical_dilate_ring(ring_pts_mm, radius, tolerance=0.02):
 
     if len(out) < 2:
         return None
-    stitched = _stitch_segments(out, 0.0005)
+    stitched = _stitch_segments(out, 0.005)
     if len(stitched) < 2:
         return None
-    for idx_s in range(len(stitched)):
-        a_pt = stitched[idx_s][-1]
+    for idx_s, seg in enumerate(stitched):
+        a_pt = seg[-1]
         b_pt = stitched[(idx_s + 1) % len(stitched)][1]
-        if math.hypot(b_pt[0] - a_pt[0], b_pt[1] - a_pt[1]) > 0.05:
+        if math.hypot(b_pt[0] - a_pt[0], b_pt[1] - a_pt[1]) > 1e-4:
             return None
+        if math.hypot(seg[-1][0] - seg[1][0], seg[-1][1] - seg[1][1]) < 0.005:
+            return None
+        if seg[0] == "arc":
+            fc = circle_through(seg[1], seg[2], seg[3])
+            if not fc or not _valid_arc(seg[1], seg[2], seg[3], fc[1], tolerance):
+                return None
     return stitched
 
 
