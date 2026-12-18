@@ -1154,11 +1154,16 @@ def _halfplane_clip_poly(ox, oy, nx, ny, shift, span):
     ]), True)
 
 
-def _split_midspan_clearance(ox, oy, nx, ny, ring):
-    """Return minimum distance from line-ring intersection points to nearest ring vertices."""
+def _angle_diff(a, b):
+    """Return shortest unsigned angular separation between angles `a` and `b` in [0, pi]."""
+    d = abs(a - b) % (2.0 * math.pi)
+    return min(d, 2.0 * math.pi - d)
+
+
+def _split_line_spans(ox, oy, nx, ny, ring, ring_ccw):
+    """Return `(spans, min_end_dist)` where each span is an interior chord across `ring`."""
     tx, ty = -ny, nx
-    min_end = float("inf")
-    hits = 0
+    raw_hits = []
     n = len(ring)
     for i in range(n):
         ax, ay = ring[i]
@@ -1171,12 +1176,46 @@ def _split_midspan_clearance(ox, oy, nx, ny, ring):
                 continue
             s = da / denom
             if -1e-6 <= s <= 1.0 + 1e-6:
+                sc = min(1.0, max(0.0, s))
+                hx = ax + sc * (bx - ax)
+                hy = ay + sc * (by - ay)
+                t = (hx - ox) * tx + (hy - oy) * ty
                 L = math.hypot(bx - ax, by - ay)
-                end_dist = min(max(0.0, s) * L, max(0.0, 1.0 - s) * L)
-                if end_dist < min_end:
-                    min_end = end_dist
-                hits += 1
-    return min_end if hits else 0.0
+                end_dist = min(sc * L, (1.0 - sc) * L)
+                raw_hits.append((t, hx, hy, end_dist))
+    if len(raw_hits) < 2:
+        return [], 0.0
+    raw_hits.sort(key=lambda item: item[0])
+    hits = []
+    for t, hx, hy, end_dist in raw_hits:
+        if hits and abs(t - hits[-1][0]) < 1e-4:
+            pt, phx, phy, ped = hits[-1]
+            hits[-1] = (pt, phx, phy, min(ped, end_dist))
+        else:
+            hits.append((t, hx, hy, end_dist))
+    spans = []
+    min_end = float("inf")
+    ring_poly = [ring_ccw]
+    for i in range(len(hits) - 1):
+        t0, x0, y0, ed0 = hits[i]
+        t1, x1, y1, ed1 = hits[i + 1]
+        if t1 - t0 <= 1e-3:
+            continue
+        mid = (0.5 * (x0 + x1), 0.5 * (y0 + y1))
+        if g.contains(ring_poly, mid):
+            spans.append((t0, (x0, y0), ed0, t1, (x1, y1), ed1))
+            if ed0 < min_end:
+                min_end = ed0
+            if ed1 < min_end:
+                min_end = ed1
+    return spans, (min_end if spans else 0.0)
+
+
+def _split_midspan_clearance(ox, oy, nx, ny, ring):
+    """Return minimum distance from line-ring intersection points to nearest ring vertices."""
+    ring_ccw = g.oriented(g.encode(ring), True)
+    _, min_end = _split_line_spans(ox, oy, nx, ny, ring, ring_ccw)
+    return min_end
 
 
 def _make_branching_components(safe, config, cancel=None, anchors=()):
@@ -1193,7 +1232,33 @@ def _make_branching_components(safe, config, cancel=None, anchors=()):
     rim_reach = max(config.hole_margin, config.avoid_margin, config.web) + 2.5
     truss_strips = []
 
-    queue = [(comp, 0) for comp in g.components(safe)]
+    MAX_NODE_DEGREE = 4
+    MIN_ANCHOR_ANGLE = math.radians(55.0)
+    node_tol = min(pitch * 0.38, max(config.web * 2.4, config.fillet * 2.0, 5.5))
+    anchor_degree = [0] * len(anchors)
+    anchor_angles = [[] for _ in anchors]
+
+    def _anchor_cap(a):
+        return 2 if a.get("multi") else MAX_NODE_DEGREE
+
+    init_comps = g.components(safe)
+    junction_nodes = []
+    for comp0 in init_comps:
+        ring = g.decode(comp0[0])
+        nr = len(ring)
+        for i in range(nr):
+            p0, p1, p2 = ring[(i - 1) % nr], ring[i], ring[(i + 1) % nr]
+            v1x, v1y = p1[0] - p0[0], p1[1] - p0[1]
+            v2x, v2y = p2[0] - p1[0], p2[1] - p1[1]
+            l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
+            if l1 > 0.5 and l2 > 0.5:
+                cos_a = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (l1 * l2)))
+                if cos_a < 0.906:
+                    if not any(math.hypot(p1[0] - a["pt"][0], p1[1] - a["pt"][1]) <= a["radius"] + rim_reach
+                               for a in anchors):
+                        junction_nodes.append([p1[0], p1[1], 2])
+
+    queue = [(comp, 0) for comp in init_comps]
     leaves = []
     idx = 0
     while queue:
@@ -1206,20 +1271,25 @@ def _make_branching_components(safe, config, cancel=None, anchors=()):
         (cx, cy), e1, _, u_min, u_max, l1, l2 = _poly_pca_axis(outer_pts)
         stop_l = max(min_span * 1.5, 2.0 * plain_gap + config.min_width * 2.0)
 
+        comp_ccw = [g.oriented(comp[0], True)]
+        comp_box = _poly_bbox(outer_pts)
+        nearby_anc_ids = []
         interior_anc = []
         rim_anc = []
         if anchors:
-            comp_ccw = [g.oriented(comp[0], True)]
-            comp_box = _poly_bbox(outer_pts)
             hole_ccws = [[g.oriented(h, True)] for h in comp[1:]]
-            for a in anchors:
+            for aid, a in enumerate(anchors):
                 pt = a["pt"]
-                if not _boxes_overlap((pt[0], pt[1], pt[0], pt[1]), comp_box, rim_reach + a["radius"]):
+                if not _boxes_overlap((pt[0], pt[1], pt[0], pt[1]), comp_box,
+                                      rim_reach + a["radius"] + config.web):
+                    continue
+                nearby_anc_ids.append(aid)
+                if anchor_degree[aid] >= _anchor_cap(a):
                     continue
                 if any(g.contains(hc, pt) for hc in hole_ccws) or g.contains(comp_ccw, pt):
-                    interior_anc.append(a)
+                    interior_anc.append(aid)
                 elif g.nearest_on_path(pt, outer_pts)[1] <= rim_reach + a["radius"]:
-                    rim_anc.append(a)
+                    rim_anc.append(aid)
 
         must_capture_hole = len(comp) > 1 and bool(interior_anc) and area >= min_split_area * 1.5 and l1 >= stop_l
         if (((area <= target_area and l1 <= pitch * 1.45) and not must_capture_hole)
@@ -1242,19 +1312,18 @@ def _make_branching_components(safe, config, cancel=None, anchors=()):
 
         anchored_cands = []
         if interior_anc or rim_anc:
-            comp_ccw = [g.oriented(comp[0], True)]
             # Tier 1: Direct anchor-to-anchor chords involving an interior anchor or spanning across `comp`.
             pair_pool = []
+            interior_set = set(interior_anc)
             pool_all = interior_anc + rim_anc
             for ai in range(len(pool_all)):
                 for aj in range(ai + 1, len(pool_all)):
-                    a1, a2 = pool_all[ai], pool_all[aj]
-                    if a1 is a2:
-                        continue
+                    id1, id2 = pool_all[ai], pool_all[aj]
+                    a1, a2 = anchors[id1], anchors[id2]
                     dist = math.hypot(a2["pt"][0] - a1["pt"][0], a2["pt"][1] - a1["pt"][1])
                     if dist < max(config.web * 2.5, 4.0):
                         continue
-                    has_int = (a1 in interior_anc) or (a2 in interior_anc)
+                    has_int = (id1 in interior_set) or (id2 in interior_set)
                     mid = (0.5 * (a1["pt"][0] + a2["pt"][0]), 0.5 * (a1["pt"][1] + a2["pt"][1]))
                     if not has_int and not g.contains(comp_ccw, mid):
                         continue
@@ -1266,47 +1335,144 @@ def _make_branching_components(safe, config, cancel=None, anchors=()):
                 nnx, nny = -dy, dx
                 ox, oy = a1["pt"]
                 hits = sum(
-                    1 for a in pool_all
-                    if abs((a["pt"][0] - ox) * nnx + (a["pt"][1] - oy) * nny) <= max(a["radius"] * 0.5, anchor_gap)
+                    1 for aid in pool_all
+                    if abs((anchors[aid]["pt"][0] - ox) * nnx + (anchors[aid]["pt"][1] - oy) * nny)
+                    <= max(anchors[aid]["radius"] * 0.5, anchor_gap)
                 )
-                clr = _split_midspan_clearance(ox, oy, nnx, nny, outer_pts)
-                anchored_cands.append((max(2, hits), clr, ox, oy, nnx, nny, anchor_gap))
+                anchored_cands.append((max(2, hits), ox, oy, nnx, nny, anchor_gap))
 
             # Tier 2: Single-anchor hub splits through interior anchors or mid-span rim anchors.
             hub_anchors = list(interior_anc)
-            for a in rim_anc:
+            for aid in rim_anc:
+                a = anchors[aid]
                 u_proj = (a["pt"][0] - cx) * base_e[0] + (a["pt"][1] - cy) * base_e[1]
                 if u_min + 0.22 * (u_max - u_min) <= u_proj <= u_min + 0.78 * (u_max - u_min):
-                    hub_anchors.append(a)
-            for a in hub_anchors[:8]:
-                ox, oy = a["pt"]
-                angles = (0.0, math.radians(35.0), math.radians(-35.0), math.radians(65.0), math.radians(-65.0))
-                for da in angles:
+                    hub_anchors.append(aid)
+            hub_angles = (
+                0.0,
+                math.radians(30.0), math.radians(-30.0),
+                math.radians(60.0), math.radians(-60.0),
+                math.radians(90.0),
+            )
+            for aid in hub_anchors[:8]:
+                ox, oy = anchors[aid]["pt"]
+                for da in hub_angles:
                     cad, sad = math.cos(da), math.sin(da)
                     nnx = nx * cad - ny * sad
                     nny = nx * sad + ny * cad
-                    clr = _split_midspan_clearance(ox, oy, nnx, nny, outer_pts)
-                    anchored_cands.append((1, clr, ox, oy, nnx, nny, anchor_gap))
+                    anchored_cands.append((1, ox, oy, nnx, nny, anchor_gap))
 
         # Tier 3: Standard mid-span T-junction fallback candidates.
         f0 = rng.uniform(0.36, 0.64)
-        cand_fracs = [f0, 0.50, 1.0 - f0]
+        cand_fracs = [f0, 0.50, 1.0 - f0, 0.30, 0.70]
         plain_cands = []
         for f in cand_fracs:
             u_s = u_min + f * (u_max - u_min)
             ox = cx + u_s * base_e[0]
             oy = cy + u_s * base_e[1]
-            clr = _split_midspan_clearance(ox, oy, nx, ny, outer_pts)
-            plain_cands.append((0, clr, ox, oy, nx, ny, plain_gap))
-        plain_cands.sort(key=lambda item: item[1], reverse=True)
+            plain_cands.append((0, ox, oy, nx, ny, plain_gap))
+
+        plain_cands_alt = []
+        u_mid = u_min + 0.50 * (u_max - u_min)
+        ox_mid = cx + u_mid * base_e[0]
+        oy_mid = cy + u_mid * base_e[1]
+        for da_deg in (25.0, -25.0, 50.0, -50.0):
+            da = math.radians(da_deg)
+            cad, sad = math.cos(da), math.sin(da)
+            nnx = nx * cad - ny * sad
+            nny = nx * sad + ny * cad
+            plain_cands_alt.append((0, ox_mid, oy_mid, nnx, nny, plain_gap))
 
         req_split_area = min_split_area * 0.55 if must_capture_hole else min_split_area
+
+        def _check_cand_degrees(ox, oy, snx, sny, h_gap):
+            spans, clr = _split_line_spans(ox, oy, snx, sny, outer_pts, comp_ccw[0])
+            if not spans:
+                return None
+            tx, ty = -sny, snx
+            ang_pos = math.atan2(ty, tx)
+            ang_neg = math.atan2(-ty, -tx)
+            anc_updates = []
+            max_deg = 3
+
+            for aid in nearby_anc_ids:
+                a = anchors[aid]
+                ax, ay = a["pt"]
+                anc_prox = a["radius"] + h_gap + max(1.0, config.web * 0.5)
+                if abs((ax - ox) * snx + (ay - oy) * sny) > anc_prox:
+                    continue
+                t_a = (ax - ox) * tx + (ay - oy) * ty
+                pos_out = any(
+                    t0 <= t_a + a["radius"] + rim_reach and t1 > t_a + max(0.5, a["radius"] * 0.5)
+                    for t0, _, _, t1, _, _ in spans
+                )
+                neg_out = any(
+                    t1 >= t_a - a["radius"] - rim_reach and t0 < t_a - max(0.5, a["radius"] * 0.5)
+                    for t0, _, _, t1, _, _ in spans
+                )
+                new_dirs = []
+                if pos_out:
+                    new_dirs.append(ang_pos)
+                if neg_out:
+                    new_dirs.append(ang_neg)
+                if not new_dirs:
+                    continue
+                new_deg = anchor_degree[aid] + len(new_dirs)
+                if new_deg > _anchor_cap(a):
+                    return None
+                for ang in new_dirs:
+                    if any(_angle_diff(ang, prev) < MIN_ANCHOR_ANGLE for prev in anchor_angles[aid]):
+                        return None
+                anc_updates.append((aid, new_dirs))
+                eff_deg = new_deg + (2 if a.get("multi") else 0)
+                if eff_deg > max_deg:
+                    max_deg = eff_deg
+
+            endpoints = []
+            for _, p0, _, _, p1, _ in spans:
+                endpoints.append(p0)
+                endpoints.append(p1)
+
+            j_hits = {}
+            endpoint_updates = []
+            for ex, ey in endpoints:
+                if any(math.hypot(ex - anchors[aid]["pt"][0], ey - anchors[aid]["pt"][1])
+                       <= anchors[aid]["radius"] + rim_reach for aid in nearby_anc_ids):
+                    continue
+                matched_indices = []
+                nearest_ji = None
+                nearest_d = float("inf")
+                for ji, (jx, jy, _) in enumerate(junction_nodes):
+                    d = math.hypot(ex - jx, ey - jy)
+                    if d <= node_tol:
+                        matched_indices.append(ji)
+                        if d < nearest_d:
+                            nearest_d = d
+                            nearest_ji = ji
+                if matched_indices:
+                    for ji in matched_indices:
+                        j_hits[ji] = j_hits.get(ji, 0) + 1
+                        if junction_nodes[ji][2] + j_hits[ji] > MAX_NODE_DEGREE:
+                            return None
+                    res_deg = junction_nodes[nearest_ji][2] + j_hits[nearest_ji]
+                    if res_deg > max_deg:
+                        max_deg = res_deg
+                    endpoint_updates.append((nearest_ji, ex, ey))
+                else:
+                    endpoint_updates.append((None, ex, ey))
+
+            return clr, max_deg, anc_updates, endpoint_updates
 
         def _evaluate_cands(cand_list):
             best_s = None
             best_k = None
             best_strip_args = None
-            for hits, clr, ox, oy, snx, sny, h_gap in cand_list:
+            best_commit = None
+            for hits, ox, oy, snx, sny, h_gap in cand_list:
+                deg_info = _check_cand_degrees(ox, oy, snx, sny, h_gap)
+                if deg_info is None:
+                    continue
+                clr, max_deg, anc_updates, endpoint_updates = deg_info
                 hp_l = [_halfplane_clip_poly(ox, oy, snx, sny, h_gap, span)]
                 hp_r = [_halfplane_clip_poly(ox, oy, -snx, -sny, h_gap, span)]
                 left_p = g.boolean(comp, hp_l, g.pc.CT_INTERSECTION)
@@ -1325,17 +1491,32 @@ def _make_branching_components(safe, config, cancel=None, anchors=()):
                 ra = sum(abs(g.area(c)) for c in rc)
                 balance = min(la, ra) / max(la, ra, 1e-6)
                 wasted = sum(abs(g.area(c)) for c in lc_all + rc_all if abs(g.area(c)) < keep_min_area)
-                key = (wasted > 0.5, -hits, round(wasted, 1), -round(balance, 2), -clr)
+                key = (wasted > 0.5, -hits, max_deg >= 4, round(wasted, 1), -round(balance, 2), -clr)
                 if best_k is None or key < best_k:
                     best_k = key
                     best_s = (lc, rc)
                     best_strip_args = (hits, ox, oy, snx, sny, h_gap)
-            return best_s, best_strip_args
+                    best_commit = (anc_updates, endpoint_updates)
+            return best_s, best_strip_args, best_commit
 
-        best_split, best_info = _evaluate_cands(anchored_cands) if anchored_cands else (None, None)
+        best_split, best_info, best_commit = (
+            _evaluate_cands(anchored_cands) if anchored_cands else (None, None, None)
+        )
         if best_split is None:
-            best_split, best_info = _evaluate_cands(plain_cands)
+            best_split, best_info, best_commit = _evaluate_cands(plain_cands)
+        if best_split is None:
+            best_split, best_info, best_commit = _evaluate_cands(plain_cands_alt)
         if best_split is not None:
+            if best_commit:
+                anc_updates, endpoint_updates = best_commit
+                for aid, new_dirs in anc_updates:
+                    anchor_degree[aid] += len(new_dirs)
+                    anchor_angles[aid].extend(new_dirs)
+                for ji, ex, ey in endpoint_updates:
+                    if ji is not None:
+                        junction_nodes[ji][2] += 1
+                    else:
+                        junction_nodes.append([ex, ey, 3])
             if best_info and best_info[0] > 0:
                 _, ox, oy, snx, sny, h_gap = best_info
                 stx, sty = -sny, snx
