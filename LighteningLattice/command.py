@@ -262,10 +262,10 @@ class Session:
         self.boolean(protect, "ignore_construction", "忽略加强筋/分割线中的构造线", c.ignore_construction)
         self.boolean(protect, "bridge_islands", "保护岛自动连接外框", c.bridge_islands,
                      "将孔保护环和避让区域用最短连接筋接到外边框，减少切除后悬空岛。")
-        self.boolean(protect, "optimal_truss", "力学最优连接（避让区分散受力枝条）", c.optimal_truss,
-                     "自动为所有避让区/内孔生成三角传力桁架与多向均匀分散的边框锚固筋，最大程度分散拉压与剪切载荷。")
-        self.value(protect, "truss_width", "最优传力枝条宽度", "mm", c.truss_width,
-                   "力学最优连接筋条的宽度；会自动与孔位保护环及圆角平滑融合。")
+        self.boolean(protect, "optimal_truss", "力学节点吸引（孔洞/避让区融入晶格节点）", c.optimal_truss,
+                     "将小孔/避让区吸引为晶格拓扑交汇节点，大避让区分散为多向周边节点，使筋条自然汇聚受力，而非生硬叠加连线。")
+        self.value(protect, "truss_width", "节点主承力筋宽", "mm", c.truss_width,
+                   "与孔洞/避让区直接相连的主承力筋条宽度；会自动与孔位保护环及圆角平滑融合。")
 
         self.dropdown(protect, "custom_avoid_shape", "自定义避让区形状", CUSTOM_AVOID_SHAPES, "circle")
         self.value(protect, "custom_avoid_x", "自定义中心 X（相对面中心）", "mm", 0.0)
@@ -645,7 +645,8 @@ class Session:
             self.scene_cache_key = scene_key
             self.scene_cache = (frame, scene)
 
-        domain_key = (scene_key, tuple(cfg_dict[k] for k in _DOMAIN_KEYS))
+        domain_key = (scene_key, config.pattern in ("pocket", "custom", "circle", "slot"),
+                      tuple(cfg_dict[k] for k in _DOMAIN_KEYS))
         if self.domain_cache_key == domain_key and self.domain_cache:
             domain = self.domain_cache
         else:
@@ -662,7 +663,7 @@ class Session:
         message = (f"<b>{len(result.holes)} 个孔</b>　开孔率 <b>{result.open_percent:.1f}%</b><br>"
                    f"净面面积 {result.face_area:.1f} mm²　切除面积 {result.removed_area:.1f} mm²<br>"
                    f"{result.candidates} 个候选单元　计算 {result.elapsed:.2f} s"
-                   + (f"　传力桁架 {len(result.truss_paths)} 组" if getattr(result, "truss_paths", None) else ""))
+                   + (f"　受力节点 / 传力筋 {len(result.truss_paths)} 组" if getattr(result, "truss_paths", None) else ""))
         if self.snapshot:
             message += "<br>使用已保存的几何快照；修改源模型后需重新采样。"
         for warning in result.warnings:

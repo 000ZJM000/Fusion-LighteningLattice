@@ -111,7 +111,7 @@ def voronoi(seeds, box, cancel=None):
     return result
 
 
-def make_cells(box, config, custom_seeds=(), cancel=None):
+def make_cells(box, config, custom_seeds=(), cancel=None, avoid_anchors=()):
     """Spacing is center pitch; density multiplier scales cell count per unit area."""
     pattern = config.pattern
     if pattern == "custom":
@@ -197,7 +197,25 @@ def make_cells(box, config, custom_seeds=(), cancel=None):
             seeds = [(vbox[0] + (i + 0.5 + rng.uniform(-0.42, 0.42)) * pitch,
                       vbox[1] + (j + 0.5 + rng.uniform(-0.42, 0.42)) * pitch)
                      for i in range(count_x) for j in range(count_y)]
-        seeds = list(dict.fromkeys((round(x, 7), round(y, 7)) for x, y in seeds))
+        local_anchors = ([(local((ax, ay)), max(arad, pitch * 0.35)) for ax, ay, arad in avoid_anchors]
+                         if (not custom_seeds and avoid_anchors) else ())
+
+        def _repel_seeds(pts):
+            if not local_anchors:
+                return pts
+            out = []
+            for sx, sy in pts:
+                for (ax, ay), min_d in local_anchors:
+                    dx, dy = sx - ax, sy - ay
+                    d = math.hypot(dx, dy)
+                    if d < min_d:
+                        ux, uy = (dx / d, dy / d) if d > 1e-6 else (1.0, 0.0)
+                        sx = max(vbox[0] + 0.1, min(vbox[2] - 0.1, ax + ux * min_d))
+                        sy = max(vbox[1] + 0.1, min(vbox[3] - 0.1, ay + uy * min_d))
+                out.append((sx, sy))
+            return out
+
+        seeds = _repel_seeds(list(dict.fromkeys((round(x, 7), round(y, 7)) for x, y in seeds)))
         if not 2 <= len(seeds) <= min(config.max_cells, 1200):
             raise ValueError("Voronoi 需要 2–1200 个不同站点。")
         for _ in range(config.relaxation):
@@ -205,7 +223,7 @@ def make_cells(box, config, custom_seeds=(), cancel=None):
             # Custom sites remain exactly where the user put them.
             if custom_seeds:
                 break
-            seeds = [g.centroid(cell) for cell in cells]
+            seeds = _repel_seeds([g.centroid(cell) for cell in cells])
         return [[world(p) for p in cell] for cell in voronoi(seeds, vbox, cancel)]
 
     step_x, step_y = pitch, pitch

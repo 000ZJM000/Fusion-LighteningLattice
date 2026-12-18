@@ -17,6 +17,11 @@ from .curves import (
 from .patterns import PATTERNS, make_cells
 
 CORNER_STYLES = ("fillet", "chamfer", "none")
+_STAMP_TRUSS_PATTERNS = ("pocket", "custom", "circle", "slot")
+_MESH_PATTERNS = (
+    "hex", "triangle", "square", "diamond", "isogrid",
+    "cairo", "chevron", "wave", "radial_web", "voronoi",
+)
 
 
 def parse_custom_avoids(raw):
@@ -300,7 +305,7 @@ def make_domain_full(scene, config):
     divider_paths = g.boolean(divider_paths) if divider_paths else []
 
     truss_paths = []
-    if getattr(config, "optimal_truss", False) and protected:
+    if getattr(config, "optimal_truss", False) and protected and config.pattern in _STAMP_TRUSS_PATTERNS:
         truss_paths = _build_optimal_truss(
             scene.face.outer, g.components(protected),
             config.truss_width / 2.0 + guard, config.tolerance)
@@ -497,6 +502,414 @@ def _build_optimal_truss(face_outer, prot_comps, truss_hw, tol=0.02):
             isl["angles"].append(phi)
             added += 1
     return g.boolean(truss_strokes) if truss_strokes else []
+
+
+def _sample_rim_anchors(rim, target_k, min_sep):
+    """Sample up to target_k perimeter anchors prioritizing sharp corners, then smooth subdivisions."""
+    n = len(rim)
+    if n < 3 or target_k <= 0:
+        return []
+    lens = [math.hypot(rim[(i + 1) % n][0] - rim[i][0], rim[(i + 1) % n][1] - rim[i][1]) for i in range(n)]
+    perim = sum(lens)
+    if perim <= 1e-6:
+        return []
+    corners = []
+    cos_corner = math.cos(math.radians(35.0))
+    for i in range(n):
+        lp = lens[(i - 1) % n]
+        ln = lens[i]
+        if lp < 0.3 or ln < 0.3:
+            continue
+        p0, p1, p2 = rim[(i - 1) % n], rim[i], rim[(i + 1) % n]
+        u1x, u1y = (p1[0] - p0[0]) / lp, (p1[1] - p0[1]) / lp
+        u2x, u2y = (p2[0] - p1[0]) / ln, (p2[1] - p1[1]) / ln
+        if u1x * u2x + u1y * u2y < cos_corner:
+            if not corners or math.hypot(p1[0] - corners[-1][1][0], p1[1] - corners[-1][1][1]) >= min_sep:
+                corners.append((i, p1))
+    if corners and math.hypot(corners[0][1][0] - corners[-1][1][0], corners[0][1][1] - corners[-1][1][1]) < min_sep:
+        if len(corners) > 1:
+            corners.pop()
+
+    if len(corners) >= 2:
+        if len(corners) >= target_k:
+            step = len(corners) / target_k
+            return [corners[int(m * step)][1] for m in range(target_k)]
+        anchors = []
+        extra_budget = target_k - len(corners)
+        spans = []
+        c_indices = [idx for idx, _ in corners]
+        for m in range(len(c_indices)):
+            i0 = c_indices[m]
+            i1 = c_indices[(m + 1) % len(c_indices)]
+            span_pts = []
+            cur = i0
+            while True:
+                span_pts.append(rim[cur])
+                if cur == i1:
+                    break
+                cur = (cur + 1) % n
+            slen = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(span_pts, span_pts[1:]))
+            spans.append((span_pts, slen))
+        total_slen = sum(s for _, s in spans) or perim
+        for span_pts, slen in spans:
+            anchors.append(span_pts[0])
+            n_sub = round(extra_budget * slen / total_slen)
+            if n_sub > 0 and slen >= min_sep * (n_sub + 1):
+                cum = [0.0]
+                for a, b in zip(span_pts, span_pts[1:]):
+                    cum.append(cum[-1] + math.hypot(b[0] - a[0], b[1] - a[1]))
+                for sub_k in range(1, n_sub + 1):
+                    target_s = slen * sub_k / (n_sub + 1)
+                    for ei in range(len(cum) - 1):
+                        if cum[ei] <= target_s <= cum[ei + 1] and cum[ei + 1] > cum[ei]:
+                            t = (target_s - cum[ei]) / (cum[ei + 1] - cum[ei])
+                            anchors.append((
+                                span_pts[ei][0] + t * (span_pts[ei + 1][0] - span_pts[ei][0]),
+                                span_pts[ei][1] + t * (span_pts[ei + 1][1] - span_pts[ei][1]),
+                            ))
+                            break
+        return anchors[:target_k]
+
+    # Smooth circular / oval loop: uniform arc-length anchors.
+    out = []
+    targets = [perim * m / target_k for m in range(target_k)]
+    acc = 0.0
+    t_idx = 0
+    for i in range(n):
+        seg_len = lens[i]
+        a, b = rim[i], rim[(i + 1) % n]
+        while t_idx < target_k and targets[t_idx] <= acc + seg_len + 1e-9:
+            frac = (targets[t_idx] - acc) / max(seg_len, 1e-9)
+            frac = max(0.0, min(1.0, frac))
+            out.append((a[0] + frac * (b[0] - a[0]), a[1] + frac * (b[1] - a[1])))
+            t_idx += 1
+        acc += seg_len
+    return out[:target_k]
+
+
+def _extract_island_anchors(face_outer, prot_comps, pitch, web, border, tol=0.02):
+    """Extract 1 center anchor for compact holes or K perimeter nodes for large cutouts."""
+    if not prot_comps:
+        return []
+    outer_ccw = [g.oriented(g.encode(face_outer), True)]
+    anchors = []
+    for comp in prot_comps:
+        contour = g.decode(comp[0])
+        if len(contour) < 3 or not any(g.contains(outer_ccw, p) for p in contour):
+            continue
+        ccw = [g.oriented(comp[0], True)]
+        area = abs(g.area(ccw))
+        perim = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(contour, contour[1:] + contour[:1]))
+        r_eq = math.sqrt(area / math.pi)
+        _, _, _, _, _, l1, _ = _poly_pca_axis(contour)
+        cent = g.centroid(contour)
+        origin = cent
+        if not g.contains(ccw, origin):
+            er = g.offset(ccw, -min(web * 0.5, 0.5), tol)
+            if er:
+                origin = g.centroid(g.decode(er[0]))
+            else:
+                origin = next(
+                    (((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5)
+                     for a, b in zip(contour, contour[len(contour) // 2:])
+                     if g.contains(ccw, ((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5))),
+                    cent,
+                )
+        if r_eq <= pitch * 0.55 and l1 <= pitch * 1.15:
+            anchors.append({"pt": origin, "radius": max(r_eq, web), "comp": comp, "ccw": ccw, "multi": False})
+        else:
+            er_d = min(web * 0.5, r_eq * 0.25, 2.0)
+            rim_paths = g.offset(ccw, -er_d, tol, True) if er_d > 0.05 else ccw
+            rim = g.decode(rim_paths[0]) if rim_paths else contour
+            target_k = max(2, min(12, round(perim / max(pitch * 0.95, 1.0))))
+            pts = _sample_rim_anchors(rim, target_k, max(web * 1.5, pitch * 0.22))
+            if border > 0 and len(pts) > 2:
+                interior_pts = [p for p in pts if g.nearest_on_path(p, face_outer)[1] >= border * 0.5]
+                if len(interior_pts) >= 2:
+                    pts = interior_pts
+            rad = min(r_eq, pitch * 0.45)
+            for pt in pts:
+                anchors.append({"pt": pt, "radius": rad, "comp": comp, "ccw": ccw, "multi": True})
+    return anchors
+
+
+def _poly_signed_area(pts):
+    return 0.5 * sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(pts, pts[1:] + pts[:1]))
+
+
+def _segs_cross_strict(a, b, c, d):
+    if (max(a[0], b[0]) <= min(c[0], d[0]) + 1e-9 or max(c[0], d[0]) <= min(a[0], b[0]) + 1e-9
+            or max(a[1], b[1]) <= min(c[1], d[1]) + 1e-9 or max(c[1], d[1]) <= min(a[1], b[1]) + 1e-9):
+        return False
+    d1 = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    d2 = (b[0] - a[0]) * (d[1] - a[1]) - (b[1] - a[1]) * (d[0] - a[0])
+    d3 = (d[0] - c[0]) * (a[1] - c[1]) - (d[1] - c[1]) * (a[0] - c[0])
+    d4 = (d[0] - c[0]) * (b[1] - c[1]) - (d[1] - c[1]) * (b[0] - c[0])
+    return (d1 * d2 < -1e-9) and (d3 * d4 < -1e-9)
+
+
+def _poly_is_simple(pts, min_area):
+    n = len(pts)
+    if n < 3 or _poly_signed_area(pts) < min_area:
+        return False
+    if n <= 3:
+        return True
+    if n <= 36:
+        for i in range(n):
+            a, b = pts[i], pts[(i + 1) % n]
+            for j in range(i + 2, n):
+                if i == 0 and j == n - 1:
+                    continue
+                if _segs_cross_strict(a, b, pts[j], pts[(j + 1) % n]):
+                    return False
+    return True
+
+
+def _attract_mesh_cells(cells, anchors, config):
+    """Snap and elastically relax shared lattice junctions onto structural hole anchors."""
+    if not cells or not anchors:
+        return cells, [], []
+    pitch = config.pitch / math.sqrt(config.density)
+    v_map = {}
+    verts = []
+    rest = []
+    v_cells = []
+    adj = []
+    cell_vids = []
+    orig_areas = []
+
+    def get_vid(pt):
+        key = (round(pt[0] * 10000), round(pt[1] * 10000))
+        vid = v_map.get(key)
+        if vid is None:
+            vid = len(verts)
+            v_map[key] = vid
+            p = (float(pt[0]), float(pt[1]))
+            verts.append(p)
+            rest.append(p)
+            v_cells.append(set())
+            adj.append(set())
+        return vid
+
+    for cell in cells:
+        raw_vids = [get_vid(p) for p in cell]
+        c_vids = []
+        for vid in raw_vids:
+            if not c_vids or vid != c_vids[-1]:
+                c_vids.append(vid)
+        if len(c_vids) > 1 and c_vids[0] == c_vids[-1]:
+            c_vids.pop()
+        if len(c_vids) < 3:
+            continue
+        area = _poly_signed_area([verts[v] for v in c_vids])
+        if abs(area) <= 1e-6:
+            continue
+        if area < 0:
+            c_vids.reverse()
+            area = -area
+        ci = len(cell_vids)
+        cell_vids.append(c_vids)
+        orig_areas.append(area)
+        m = len(c_vids)
+        for k in range(m):
+            u, w = c_vids[k], c_vids[(k + 1) % m]
+            v_cells[u].add(ci)
+            adj[u].add(w)
+            adj[w].add(u)
+
+    if not cell_vids:
+        return cells, [], []
+
+    junctions = [v for v in range(len(verts)) if len(adj[v]) >= 3]
+    junc_set = set(junctions)
+    if not junctions:
+        return cells, [], []
+
+    # Collect degree-2 curve chains between junctions (for curved wave/radial_web tiles)
+    # and direct junction-to-junction neighbor links for relaxation and strut thickening.
+    junc_adj = {v: set() for v in junctions}
+    chains = {}  # (min_u, max_w, mid0) -> (u, w, mids_list, t_fracs)
+    chains_by_junc = {v: [] for v in junctions}
+    for c_vids in cell_vids:
+        m = len(c_vids)
+        j_pos = [k for k, v in enumerate(c_vids) if v in junc_set]
+        if len(j_pos) < 2:
+            continue
+        for idx_j in range(len(j_pos)):
+            p0 = j_pos[idx_j]
+            p1 = j_pos[(idx_j + 1) % len(j_pos)]
+            u, w = c_vids[p0], c_vids[p1]
+            if u == w:
+                continue
+            junc_adj[u].add(w)
+            junc_adj[w].add(u)
+            mids = []
+            cur = (p0 + 1) % m
+            while cur != p1:
+                mids.append(c_vids[cur])
+                cur = (cur + 1) % m
+            if mids:
+                key = (min(u, w), max(u, w), mids[0] if u < w else mids[-1])
+                if key not in chains:
+                    seq = [u] + mids + [w]
+                    cum = [0.0]
+                    for a_i, b_i in zip(seq, seq[1:]):
+                        cum.append(cum[-1] + math.hypot(rest[b_i][0] - rest[a_i][0], rest[b_i][1] - rest[a_i][1]))
+                    tot = max(cum[-1], 1e-9)
+                    fracs = [cum[k + 1] / tot for k in range(len(mids))]
+                    entry = (u, w, mids, fracs)
+                    chains[key] = entry
+                    chains_by_junc[u].append(entry)
+                    chains_by_junc[w].append(entry)
+
+    def _update_chains_for(j_ids, backup=None):
+        seen_c = set()
+        for j in j_ids:
+            for ch in chains_by_junc.get(j, ()):
+                cid = id(ch)
+                if cid in seen_c:
+                    continue
+                seen_c.add(cid)
+                u, w, mids, fracs = ch
+                dux, duy = verts[u][0] - rest[u][0], verts[u][1] - rest[u][1]
+                dwx, dwy = verts[w][0] - rest[w][0], verts[w][1] - rest[w][1]
+                for mv, t in zip(mids, fracs):
+                    if backup is not None and mv not in backup:
+                        backup[mv] = verts[mv]
+                    verts[mv] = (
+                        rest[mv][0] + (1.0 - t) * dux + t * dwx,
+                        rest[mv][1] + (1.0 - t) * duy + t * dwy,
+                    )
+
+    def _touched_cells(v_ids):
+        out = set()
+        for v in v_ids:
+            out.update(v_cells[v])
+        return out
+
+    # Phase 1: Snap closest unpinned junction onto each anchor with smooth radial field.
+    max_snap = pitch * 0.78
+    min_pin_dist = max(config.web * 1.2, pitch * 0.22)
+    pinned = {}  # vid -> anchor
+    for anchor in anchors:
+        ax, ay = anchor["pt"]
+        best_v = None
+        best_d = max_snap
+        for v in junctions:
+            if v in pinned:
+                continue
+            d = math.hypot(verts[v][0] - ax, verts[v][1] - ay)
+            if d > best_d:
+                continue
+            if any(math.hypot(verts[pv][0] - ax, verts[pv][1] - ay) < min_pin_dist for pv in pinned):
+                continue
+            best_d = d
+            best_v = v
+        if best_v is None:
+            continue
+        bx, by = verts[best_v]
+        disp_x, disp_y = ax - bx, ay - by
+        if math.hypot(disp_x, disp_y) < 1e-6:
+            pinned[best_v] = anchor
+            continue
+        committed = False
+        for r_inf in (pitch * 1.8, pitch * 1.15, pitch * 0.55):
+            backup = {}
+            moved_juncs = [best_v]
+            backup[best_v] = verts[best_v]
+            verts[best_v] = (ax, ay)
+            if r_inf > pitch * 0.6:
+                for u in junctions:
+                    if u == best_v or u in pinned:
+                        continue
+                    du = math.hypot(verts[u][0] - bx, verts[u][1] - by)
+                    if du < r_inf:
+                        w = (1.0 - du / r_inf) ** 2
+                        backup[u] = verts[u]
+                        verts[u] = (verts[u][0] + w * disp_x, verts[u][1] + w * disp_y)
+                        moved_juncs.append(u)
+            _update_chains_for(moved_juncs, backup)
+            affected = _touched_cells(backup.keys())
+            if all(_poly_is_simple([verts[k] for k in cell_vids[ci]], orig_areas[ci] * 0.18) for ci in affected):
+                pinned[best_v] = anchor
+                committed = True
+                break
+            for v_old, pt_old in backup.items():
+                verts[v_old] = pt_old
+        if not committed and best_d < pitch * 0.35:
+            backup = {best_v: verts[best_v]}
+            verts[best_v] = (ax, ay)
+            _update_chains_for([best_v], backup)
+            affected = _touched_cells(backup.keys())
+            if all(_poly_is_simple([verts[k] for k in cell_vids[ci]], orig_areas[ci] * 0.18) for ci in affected):
+                pinned[best_v] = anchor
+            else:
+                for v_old, pt_old in backup.items():
+                    verts[v_old] = pt_old
+
+    if not pinned:
+        return cells, [], []
+
+    # Phase 2: Damped elastic Laplacian relaxation around pinned nodes (keeps ribs tensioned).
+    relax_r = pitch * 2.8
+    relax_candidates = []
+    pinned_pts = [verts[pv] for pv in pinned]
+    for v in junctions:
+        if v in pinned or len(junc_adj[v]) < 3:
+            continue
+        d_pin = min(math.hypot(verts[v][0] - px, verts[v][1] - py) for px, py in pinned_pts)
+        if d_pin <= relax_r:
+            relax_candidates.append((v, 0.55 * (1.0 - d_pin / relax_r)))
+
+    for _ in range(8):
+        for v, alpha in relax_candidates:
+            nbrs = junc_adj[v]
+            if not nbrs:
+                continue
+            avg_x = sum(verts[u][0] for u in nbrs) / len(nbrs)
+            avg_y = sum(verts[u][1] for u in nbrs) / len(nbrs)
+            step = 0.45 * alpha
+            cand = (verts[v][0] + step * (avg_x - verts[v][0]),
+                    verts[v][1] + step * (avg_y - verts[v][1]))
+            if math.hypot(cand[0] - verts[v][0], cand[1] - verts[v][1]) < 1e-4:
+                continue
+            backup = {v: verts[v]}
+            verts[v] = cand
+            _update_chains_for([v], backup)
+            affected = _touched_cells(backup.keys())
+            if not all(_poly_is_simple([verts[k] for k in cell_vids[ci]], orig_areas[ci] * 0.22) for ci in affected):
+                for v_old, pt_old in backup.items():
+                    verts[v_old] = pt_old
+
+    # Phase 3: Collect preview highlights and optional thickening on ribs directly incident to pinned nodes.
+    guard = 3 * config.tolerance
+    preview_hw = max(config.truss_width, config.web) / 2.0 + guard
+    extra_hw = config.truss_width / 2.0 + guard if config.truss_width > config.web + 1e-4 else 0.0
+    seen_edges = set()
+    truss_strokes = []
+    extra_strokes = []
+    chain_lookup = {}
+    for ch in chains.values():
+        u, w, mids, _ = ch
+        chain_lookup[(u, w)] = [u] + mids + [w]
+        chain_lookup[(w, u)] = [w] + list(reversed(mids)) + [u]
+
+    for pv in pinned:
+        for nv in junc_adj[pv]:
+            ekey = (min(pv, nv), max(pv, nv))
+            if ekey in seen_edges:
+                continue
+            seen_edges.add(ekey)
+            seq_ids = chain_lookup.get((pv, nv), [pv, nv])
+            pts_chain = [verts[k] for k in seq_ids]
+            truss_strokes += g.stroke(pts_chain, preview_hw, config.tolerance, cap="round")
+            if extra_hw > 0:
+                extra_strokes += g.stroke(pts_chain, extra_hw, config.tolerance, cap="round")
+
+    deformed_cells = [[verts[v] for v in c_vids] for c_vids in cell_vids]
+    truss_paths = g.boolean(truss_strokes) if truss_strokes else []
+    extra_rib_paths = g.boolean(extra_strokes) if extra_strokes else []
+    return deformed_cells, truss_paths, extra_rib_paths
 
 
 def _bridge_component_islands(comp, config):
@@ -766,16 +1179,19 @@ def _split_midspan_clearance(ox, oy, nx, ny, ring):
     return min_end if hits else 0.0
 
 
-def _make_branching_components(safe, config, cancel=None):
-    """Recursively split `safe` with mid-span organic T-junction ribs directly inside the domain."""
+def _make_branching_components(safe, config, cancel=None, anchors=()):
+    """Recursively split `safe` with anchor-attracted structural ribs or mid-span T-junctions."""
     rng = random.Random(config.seed)
     pitch = config.pitch / math.sqrt(config.density)
     target_area = pitch * pitch * 0.95
     min_span = pitch * 0.62
-    half_gap = config.web / 2.0 + 2.0 * config.tolerance
+    plain_gap = config.web / 2.0 + 2.0 * config.tolerance
+    anchor_gap = max(config.web, config.truss_width) / 2.0 + 2.0 * config.tolerance
     keep_min_area = max(config.min_area, 1e-6)
     min_split_area = max(keep_min_area, target_area * 0.12)
     ang_bias = math.radians(config.angle)
+    rim_reach = max(config.hole_margin, config.avoid_margin, config.web) + 2.5
+    truss_strips = []
 
     queue = [(comp, 0) for comp in g.components(safe)]
     leaves = []
@@ -788,9 +1204,26 @@ def _make_branching_components(safe, config, cancel=None):
         outer_pts = g.decode(comp[0])
         area = abs(g.area(comp))
         (cx, cy), e1, _, u_min, u_max, l1, l2 = _poly_pca_axis(outer_pts)
-        stop_l = max(min_span * 1.5, 2.0 * half_gap + config.min_width * 2.0)
-        if ((area <= target_area and l1 <= pitch * 1.45)
-                or area < min_split_area * 2.0
+        stop_l = max(min_span * 1.5, 2.0 * plain_gap + config.min_width * 2.0)
+
+        interior_anc = []
+        rim_anc = []
+        if anchors:
+            comp_ccw = [g.oriented(comp[0], True)]
+            comp_box = _poly_bbox(outer_pts)
+            hole_ccws = [[g.oriented(h, True)] for h in comp[1:]]
+            for a in anchors:
+                pt = a["pt"]
+                if not _boxes_overlap((pt[0], pt[1], pt[0], pt[1]), comp_box, rim_reach + a["radius"]):
+                    continue
+                if any(g.contains(hc, pt) for hc in hole_ccws) or g.contains(comp_ccw, pt):
+                    interior_anc.append(a)
+                elif g.nearest_on_path(pt, outer_pts)[1] <= rim_reach + a["radius"]:
+                    rim_anc.append(a)
+
+        must_capture_hole = len(comp) > 1 and bool(interior_anc) and area >= min_split_area * 1.5 and l1 >= stop_l
+        if (((area <= target_area and l1 <= pitch * 1.45) and not must_capture_hole)
+                or (area < min_split_area * 2.0 and not must_capture_hole)
                 or l1 < stop_l
                 or len(leaves) + len(queue) >= config.max_cells):
             leaves.append(comp)
@@ -807,45 +1240,118 @@ def _make_branching_components(safe, config, cancel=None):
         ny = base_e[0] * sa + base_e[1] * ca
         span = max(1000.0, l1 + l2 + 100.0)
 
+        anchored_cands = []
+        if interior_anc or rim_anc:
+            comp_ccw = [g.oriented(comp[0], True)]
+            # Tier 1: Direct anchor-to-anchor chords involving an interior anchor or spanning across `comp`.
+            pair_pool = []
+            pool_all = interior_anc + rim_anc
+            for ai in range(len(pool_all)):
+                for aj in range(ai + 1, len(pool_all)):
+                    a1, a2 = pool_all[ai], pool_all[aj]
+                    if a1 is a2:
+                        continue
+                    dist = math.hypot(a2["pt"][0] - a1["pt"][0], a2["pt"][1] - a1["pt"][1])
+                    if dist < max(config.web * 2.5, 4.0):
+                        continue
+                    has_int = (a1 in interior_anc) or (a2 in interior_anc)
+                    mid = (0.5 * (a1["pt"][0] + a2["pt"][0]), 0.5 * (a1["pt"][1] + a2["pt"][1]))
+                    if not has_int and not g.contains(comp_ccw, mid):
+                        continue
+                    pair_pool.append((0 if has_int else 1, dist, a1, a2))
+            pair_pool.sort(key=lambda item: (item[0], item[1]))
+            for _, dist, a1, a2 in pair_pool[:10]:
+                dx = (a2["pt"][0] - a1["pt"][0]) / dist
+                dy = (a2["pt"][1] - a1["pt"][1]) / dist
+                nnx, nny = -dy, dx
+                ox, oy = a1["pt"]
+                hits = sum(
+                    1 for a in pool_all
+                    if abs((a["pt"][0] - ox) * nnx + (a["pt"][1] - oy) * nny) <= max(a["radius"] * 0.5, anchor_gap)
+                )
+                clr = _split_midspan_clearance(ox, oy, nnx, nny, outer_pts)
+                anchored_cands.append((max(2, hits), clr, ox, oy, nnx, nny, anchor_gap))
+
+            # Tier 2: Single-anchor hub splits through interior anchors or mid-span rim anchors.
+            hub_anchors = list(interior_anc)
+            for a in rim_anc:
+                u_proj = (a["pt"][0] - cx) * base_e[0] + (a["pt"][1] - cy) * base_e[1]
+                if u_min + 0.22 * (u_max - u_min) <= u_proj <= u_min + 0.78 * (u_max - u_min):
+                    hub_anchors.append(a)
+            for a in hub_anchors[:8]:
+                ox, oy = a["pt"]
+                angles = (0.0, math.radians(35.0), math.radians(-35.0), math.radians(65.0), math.radians(-65.0))
+                for da in angles:
+                    cad, sad = math.cos(da), math.sin(da)
+                    nnx = nx * cad - ny * sad
+                    nny = nx * sad + ny * cad
+                    clr = _split_midspan_clearance(ox, oy, nnx, nny, outer_pts)
+                    anchored_cands.append((1, clr, ox, oy, nnx, nny, anchor_gap))
+
+        # Tier 3: Standard mid-span T-junction fallback candidates.
         f0 = rng.uniform(0.36, 0.64)
         cand_fracs = [f0, 0.50, 1.0 - f0]
-        scored = []
+        plain_cands = []
         for f in cand_fracs:
             u_s = u_min + f * (u_max - u_min)
             ox = cx + u_s * base_e[0]
             oy = cy + u_s * base_e[1]
             clr = _split_midspan_clearance(ox, oy, nx, ny, outer_pts)
-            scored.append((clr, ox, oy))
-        scored.sort(key=lambda item: item[0], reverse=True)
+            plain_cands.append((0, clr, ox, oy, nx, ny, plain_gap))
+        plain_cands.sort(key=lambda item: item[1], reverse=True)
 
-        best_split = None
-        best_key = None
-        for clr, ox, oy in scored:
-            hp_l = [_halfplane_clip_poly(ox, oy, nx, ny, half_gap, span)]
-            hp_r = [_halfplane_clip_poly(ox, oy, -nx, -ny, half_gap, span)]
-            left_p = g.boolean(comp, hp_l, g.pc.CT_INTERSECTION)
-            right_p = g.boolean(comp, hp_r, g.pc.CT_INTERSECTION)
-            if not left_p or not right_p:
-                continue
-            lc_all = g.components(left_p)
-            rc_all = g.components(right_p)
-            lc = [c for c in lc_all if abs(g.area(c)) >= keep_min_area]
-            rc = [c for c in rc_all if abs(g.area(c)) >= keep_min_area]
-            if (not lc or not rc
-                    or max(abs(g.area(c)) for c in lc) < min_split_area
-                    or max(abs(g.area(c)) for c in rc) < min_split_area):
-                continue
-            wasted = sum(abs(g.area(c)) for c in lc_all + rc_all if abs(g.area(c)) < keep_min_area)
-            key = (wasted, -clr)
-            if best_key is None or key < best_key:
-                best_key = key
-                best_split = (lc, rc)
+        req_split_area = min_split_area * 0.55 if must_capture_hole else min_split_area
+
+        def _evaluate_cands(cand_list):
+            best_s = None
+            best_k = None
+            best_strip_args = None
+            for hits, clr, ox, oy, snx, sny, h_gap in cand_list:
+                hp_l = [_halfplane_clip_poly(ox, oy, snx, sny, h_gap, span)]
+                hp_r = [_halfplane_clip_poly(ox, oy, -snx, -sny, h_gap, span)]
+                left_p = g.boolean(comp, hp_l, g.pc.CT_INTERSECTION)
+                right_p = g.boolean(comp, hp_r, g.pc.CT_INTERSECTION)
+                if not left_p or not right_p:
+                    continue
+                lc_all = g.components(left_p)
+                rc_all = g.components(right_p)
+                lc = [c for c in lc_all if abs(g.area(c)) >= keep_min_area]
+                rc = [c for c in rc_all if abs(g.area(c)) >= keep_min_area]
+                if (not lc or not rc
+                        or max(abs(g.area(c)) for c in lc) < req_split_area
+                        or max(abs(g.area(c)) for c in rc) < req_split_area):
+                    continue
+                la = sum(abs(g.area(c)) for c in lc)
+                ra = sum(abs(g.area(c)) for c in rc)
+                balance = min(la, ra) / max(la, ra, 1e-6)
+                wasted = sum(abs(g.area(c)) for c in lc_all + rc_all if abs(g.area(c)) < keep_min_area)
+                key = (wasted > 0.5, -hits, round(wasted, 1), -round(balance, 2), -clr)
+                if best_k is None or key < best_k:
+                    best_k = key
+                    best_s = (lc, rc)
+                    best_strip_args = (hits, ox, oy, snx, sny, h_gap)
+            return best_s, best_strip_args
+
+        best_split, best_info = _evaluate_cands(anchored_cands) if anchored_cands else (None, None)
+        if best_split is None:
+            best_split, best_info = _evaluate_cands(plain_cands)
         if best_split is not None:
+            if best_info and best_info[0] > 0:
+                _, ox, oy, snx, sny, h_gap = best_info
+                stx, sty = -sny, snx
+                strip = g.stroke([(ox - span * stx, oy - span * sty),
+                                  (ox + span * stx, oy + span * sty)],
+                                 h_gap, config.tolerance, cap="butt")
+                if strip:
+                    clipped_strip = g.boolean(comp, strip, g.pc.CT_INTERSECTION)
+                    if clipped_strip:
+                        truss_strips.extend(clipped_strip)
             for sub in best_split[0] + best_split[1]:
                 queue.append((sub, depth + 1))
         else:
             leaves.append(comp)
-    return leaves
+    truss_paths = g.boolean(truss_strips) if truss_strips else []
+    return leaves, truss_paths
 
 
 def _component_to_curves(comp, config, check_min_width=True, measure_only=False):
@@ -1040,6 +1546,13 @@ def generate(scene, config=None, cancel=None, cached_domain=None):
                 best_dist = d
         return config.reinforcement * max(0.0, 1.0 - best_dist / config.reinforcement_distance)
 
+    anchors = []
+    if getattr(config, "optimal_truss", False) and protected and config.pattern not in _STAMP_TRUSS_PATTERNS:
+        eff_pitch = config.pitch / math.sqrt(config.density)
+        anchors = _extract_island_anchors(
+            scene.face.outer, g.components(protected),
+            eff_pitch, config.web, config.border, config.tolerance)
+
     prepared = []  # list of (poly_points_outer, hole_points_list, center, factor, bbox)
     candidate_count = 0
 
@@ -1049,7 +1562,9 @@ def generate(scene, config=None, cancel=None, cached_domain=None):
                 raise ValueError("自定义梁模式需要至少选择一条草图线或模型边线。")
             work_safe_comps = g.components(safe)
         else:
-            work_safe_comps = _make_branching_components(safe, config, cancel)
+            work_safe_comps, branch_truss = _make_branching_components(safe, config, cancel, anchors=anchors)
+            if branch_truss:
+                truss_paths = branch_truss
         candidate_count = len(work_safe_comps)
         for index, comp in enumerate(work_safe_comps):
             if cancel and index % 20 == 0:
@@ -1068,7 +1583,17 @@ def generate(scene, config=None, cancel=None, cached_domain=None):
                 h_pts = [g.decode(h) for h in wc[1:]]
                 prepared.append((o_pts, h_pts, c_center, factor, _poly_bbox(o_pts)))
     else:
-        cells = make_cells(box, config, scene.seeds, cancel)
+        avoid_arg = [(a["pt"][0], a["pt"][1], a["radius"]) for a in anchors] if anchors else ()
+        cells = make_cells(box, config, scene.seeds, cancel, avoid_anchors=avoid_arg)
+        if anchors and config.pattern in _MESH_PATTERNS:
+            cells, mesh_truss, extra_ribs = _attract_mesh_cells(cells, anchors, config)
+            if mesh_truss:
+                truss_paths = mesh_truss
+            if extra_ribs:
+                safe = g.boolean(safe, extra_ribs, g.pc.CT_DIFFERENCE)
+                if not safe:
+                    raise ValueError("边框与避让区域覆盖了整个面。请减小边框或避让延展。")
+                safe_box = g.bounds(safe)
         candidate_count = len(cells)
         for index, cell in enumerate(cells):
             if cancel and index % 30 == 0:
